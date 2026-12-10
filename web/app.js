@@ -1,0 +1,156 @@
+import {PriceChart} from './chart.js';
+
+async function main(){
+    const $=q=>document.querySelector(q);
+    const nf=new Intl.NumberFormat('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});
+    const number=x=>x==null?'—':nf.format(x);
+    const signed=x=>x==null?'—':(x>0?'+':'')+number(x);
+    const pct=x=>x==null?'—':number(x)+'%';
+    const signClass=x=>x>0?'pos':x<0?'neg':'';
+    const date=t=>new Date(t*1000).toISOString().slice(0,16).replace('T',' ');
+    const duration=m=>m>=1440?`${Math.floor(m/1440)}天 ${Math.floor(m%1440/60)}时${m%60?' '+m%60+'分':''}`:
+        (m>=60?`${Math.floor(m/60)}时${m%60?' '+m%60+'分':''}`:`${m}分`);
+    const reasons={A:'4H 黄上',D:'4H 白绿金叉',OPEN:'样本末未平仓'};
+    const reasonLabel=code=>code.split('+').map(part=>reasons[part]??part).join('、');
+    const error=err=>{$('#error').hidden=false;$('#error').textContent=err.message||String(err);};
+    const get=async url=>{const r=await fetch(url);if(!r.ok) throw Error(`无法读取 ${url} (${r.status})`);return r.json();};
+    const current=await get('data/current.json');
+    const manifestUrl=new URL('data/'+current.manifest,location.href);
+    const manifest=await get(manifestUrl);
+    if(manifest.schema!==7) throw Error('不支持此版本的回测数据');
+    const names=Object.fromEntries(manifest.variants.map(v=>[v.id,`${v.versionCode} · ${v.name}`]));
+    let report,chosen,page=0,tab='history',requestId=0;
+    const pageSize=10;
+    const chart=new PriceChart($('#plot'),manifest,manifestUrl,(tr,narrow)=>{
+        selectTrade(tr,narrow?'zoom':'pick').catch(error);
+    },error);
+    function renderPeriods(){
+        $('#periods').innerHTML=['15M','1H','4H','1D'].map(p=>`<button aria-pressed="${chart.period===p}" class="${chart.period===p?'active':''}" data-period="${p}">${p}</button>`).join('');
+    }
+    $('#periods').onclick=async e=>{
+        const p=e.target.closest('[data-period]')?.dataset.period;
+        if(!p) return;
+        try{const pending=chart.change(p);renderPeriods();await pending;}catch(err){error(err);}
+    };
+    $('#ma').onclick=()=>{
+        const show=$('#ma').getAttribute('aria-pressed')!=='true';
+        $('#ma').setAttribute('aria-pressed',show);$('#averages').hidden=!show;chart.toggleMA(show);
+    };
+    $('#focus').onclick=()=>{if(chosen) chart.focus(chosen).catch(error);};
+    function renderRules(){
+        $('#sample').textContent=`${date(manifest.start).slice(0,10)} — ${date(manifest.end-1).slice(0,10)}  /  UTC　·　入场每 1H 检查 · 周黄下、周白下和周 DIF 每 1D 更新 · 日收盘、日均线和日 DIF 每 4H 更新`;
+        $('#methodText').innerHTML=[
+        `<b>入场</b>　每根 1H 收线检查五个周期的入场条件。周线黄下、白下且 DIF 降，日线黄下、黄白死叉且 DIF 降，4H 黄下、黄白死叉、白绿死叉且 MACD 死叉，1H 黄绿、黄白、白绿均为死叉。整点刚收完的 15M 线须满足黄白死叉，即 EMA21 严格低于 SMA60。完整条件由假变真时开空。`,
+        `<b>指标取值</b>　每日 UTC 00:00，用刚收完的日线标记价收盘更新临时周收盘、周 EMA21 和周 DIF。周黄下要求临时周收盘严格低于临时周 EMA21。周白下要求同一收盘严格低于周 SMA60，以此前 59 根完整周收盘和本次临时周收盘取算术平均。日 DIF 每根 4H 收线更新。周、日 DIF 分别与采样时上一完整周、日的 DIF 比较。各项取值沿用至下一次采样。临时日收盘、日 EMA21 和日 SMA60 在每根 4H 收线更新。每根 1H 收线用当小时的收盘价更新临时 4H 入场指标，4H 和 1H 的白线须同时低于各自的绿线。黄、白、绿为 EMA21、SMA60、SMA200。MACD 为 8、16、11，信号线为 SMA11。`,
+        `<b>离场</b>　每根完整 4H 收线检查黄上（收盘价 > EMA21）和白绿金叉（SMA60 > SMA200）。首个满足条件的时点平仓，同刻成立的条件全部列入逐笔记录。`,
+        `<b>成交与成本</b>　图表和信号为 Binance USDⓈ-M BTCUSDT 标记价。信号收盘确认，下一根 1M 合约成交价开盘近似成交。初始 10,000 USDT，1 倍名义仓位，按当时权益定量，单边手续费 0.04%，滑点为零，按历史费率结算。`,
+        `<b>统计</b>　区间下跌率以平仓成交价低于开仓成交价的已平仓笔数计算。收益率与分钟收盘盯市回撤包含手续费和资金费。最大有利与不利波动用持仓期间合约成交价高低点。分组按入场年份或实际离场原因统计。`,
+        `<b>时间与数据</b>　全部时间为 UTC。核心指标从 ${date(manifest.warmup).slice(0,10)} 起预热。周 SMA60 另用了从 ${date(manifest.weeklySmaHistoryStart).slice(0,10)} 起的完整周收盘。正式样本共 ${manifest.fundingEvents.toLocaleString()} 次资金费结算。资金费缺结算标记价时使用当分钟标记价开盘。页面可离线使用本地已生成的快照。`
+        ].map(s=>`<p>${s}</p>`).join('');
+    }
+    $('#method').onclick=()=>$('#methodBox').showModal();
+    function metrics(){
+        const s=report.summary;
+        const cards=[['净收益率',signed(s.totalPct)+'%',signClass(s.totalPct)],['最大回撤',pct(s.maxDD),''],
+            ['已平仓交易',String(s.count),''],['区间下跌率',pct(s.downPct),''],['持仓时间占比',pct(s.exposure),'']];
+        $('#metrics').innerHTML=cards.map(([title,value,cls])=>`<div class="metric"><span>${title}</span><strong class="${cls}">${value}</strong></div>`).join('');
+    }
+    function detail(){
+        $('#prev').disabled=!chosen||chosen.id===1;
+        $('#next').disabled=!chosen||chosen.id===report.trades.length;
+        $('#focus').disabled=!chosen;
+        if(!chosen){$('#detailBody').innerHTML='<p class="empty">当前版本没有交易。</p>';return;}
+        const t=chosen,f=t.facts,e=t.exitFacts;
+        const exitEvidence=e?`<p>${date(t.exitTime)} UTC 收完 4H 线。收盘价 ${number(e.fourClose)}，黄 EMA21 ${number(e.fourEma21)}。4H 黄上${e.fourClose>e.fourEma21?'成立':'未成立'}。</p>
+            <p>白 SMA60 ${number(e.fourSma60)}，绿 SMA200 ${number(e.fourSma200)}。4H 白绿金叉${e.fourSma60>e.fourSma200?'成立':'未成立'}。</p>`:'';
+        const wb=f.weeklyBelow;
+        const small=f.smallFilter;
+        const fact=(title,value,cls='')=>`<div><span>${title}</span><strong class="${cls}">${value}</strong></div>`;
+        const priceEvent=(name,time,price)=>`<li><div><span>${name}</span><time>${date(time)}</time></div><strong>${number(price)}</strong></li>`;
+        $('#detailBody').innerHTML=`
+        <div class="tradetag"><b>#${String(t.id).padStart(3,'0')}</b><span class="pill">${t.exitTime?'已平仓':'未平仓'} · 做空</span></div>
+        <ul class="events">${priceEvent('开仓',t.entryTime,t.entryPrice)}${priceEvent(t.exitTime?'平仓':'期末估值',t.markedUntil,t.valuationPrice)}</ul>
+        <div class="facts">${fact('单笔净收益',signed(t.netPct)+'%',signClass(t.netPct))}${fact('持仓时长',duration(t.holdMin))}
+        ${fact('最大有利波动',pct(t.mfe),'pos')}${fact('最大不利波动',pct(t.mae),'neg')}</div>
+        <p class="detailnote"><strong>离场</strong>　${reasonLabel(t.reason)}</p>
+        <details id="entryDetails"><summary>入场依据 · ${names[report.id]}</summary>
+        <p><b>1W</b>临时 DIF ${number(f.week[0])} &lt; 前周 ${number(f.week[1])}，采样 ${date(f.difSampleTime.week)} UTC。</p>
+        <p><b>周黄下</b>${date(wb.sampleTime)} UTC 收完 1D 线时，临时周收盘 ${number(wb.close)} &lt; 周 EMA21 ${number(wb.ema21)}。</p>
+        <p><b>周白下</b>${date(wb.sampleTime)} UTC 收完 1D 线时，临时周收盘 ${number(wb.close)} &lt; 周 SMA60 ${number(wb.sma60)}。</p>
+        <p><b>1D</b>临时收盘 ${number(f.day[0])} &lt; 黄 ${number(f.day[1])} &lt; 白 ${number(f.day[2])}，采样 ${date(f.dayPriceSampleTime)} UTC。临时 DIF ${number(f.day[3])} &lt; 前日 ${number(f.day[4])}，采样 ${date(f.difSampleTime.day)} UTC。</p>
+        <p><b>4H</b>临时收盘 ${number(f.four[0])} &lt; 黄 ${number(f.four[1])} &lt; 白 ${number(f.four[2])}。DIF ${number(f.four[3])} &lt; 信号线 ${number(f.four[4])}。</p>
+        <p><b>1H</b>黄 ${number(f.hour[0])} &lt; 白 ${number(f.hour[1])}，且低于绿 ${number(f.hour[2])}。</p>
+        ${f.fourWhiteGreen?`<p><b>4H 白绿死叉</b>${date(f.sampleTime)} UTC 按 1H 收盘更新，临时 4H 白 SMA60 ${number(f.fourWhiteGreen.sma60)} &lt; 绿 SMA200 ${number(f.fourWhiteGreen.sma200)}。</p>`:''}
+        ${report.whiteGreenEntry?.includes('1H')?`<p><b>1H 白绿死叉</b>${date(f.sampleTime)} UTC 收线，白 SMA60 ${number(f.hour[1])} &lt; 绿 SMA200 ${number(f.hour[2])}。</p>`:''}
+        <p><b>15M</b>${date(small.sampleTime)} UTC 收线，黄 EMA21 ${number(f.small[0])} &lt; 白 SMA60 ${number(small.sma)}，黄白死叉成立。</p></details>
+        <details><summary>离场依据与成交明细</summary>${exitEvidence}
+        <p>入场信号 ${new Date(t.entrySignalMs).toISOString().slice(0,23).replace('T',' ')} UTC${t.exitSignalMs?`<br>离场信号 ${new Date(t.exitSignalMs).toISOString().slice(0,23).replace('T',' ')} UTC`:''}</p>
+        <p>区间 BTC ${signed(t.marketPct)}% · 毛盈亏 ${signed(t.gross)} USDT<br>手续费 ${number(t.fees)} · 资金费 ${signed(t.funding)} USDT<br>单笔净盈亏 ${signed(t.net)} USDT</p></details>`;
+    }
+    function filterTrades(){
+        const year=$('#year').value,why=$('#reason').value;
+        return report.trades.filter(t=>(!year||date(t.entryTime).startsWith(year))&&(!why||t.reason===why)).reverse();
+    }
+    function renderTable(){
+        $('#historyTab').classList.toggle('selected',tab==='history');
+        $('#statsTab').classList.toggle('selected',tab==='stats');
+        $('#filters').hidden=tab==='stats';
+        $('#pager').hidden=tab==='stats';
+        const table=(heads,body)=>`<div class="scroll"><table><thead><tr>${heads.map(x=>`<th>${x}</th>`).join('')}</tr></thead><tbody>${body}</tbody></table></div>`;
+        if(tab==='stats'){
+            const group=(label,data)=>`<h3 class="group">${label}</h3>`+table(['分组','已平仓','净盈亏 USDT','胜率','区间下跌率','BTC 涨跌中位数'],data.map(r=>
+                `<tr><td>${reasonLabel(r.label)}</td><td>${r.count}</td><td class="${signClass(r.net)}">${signed(r.net)}</td><td>${pct(r.winPct)}</td><td>${pct(r.downPct)}</td><td>${signed(r.medianMove)}%</td></tr>`).join(''));
+            const comparison=table(['策略版本','条件成立小时','由假变真次数','实际开仓','净收益率','最大回撤'],manifest.variants.map(v=>{
+                const s=v.summary;
+                return `<tr><td>${names[v.id]}</td><td>${s.qualifiedHours}</td><td>${s.entryEdges}</td><td>${s.count+s.openCount}</td><td class="${signClass(s.totalPct)}">${signed(s.totalPct)}%</td><td>${pct(s.maxDD)}</td></tr>`;
+            }).join(''));
+            $('#table').innerHTML='<h3 class="group">策略汇总</h3>'+comparison+group('全部已平仓交易',[{label:'总计',...report.summary}])+group('按离场原因',report.reasons)+group('按入场年份',report.years);
+            return;
+        }
+        const rows=filterTrades(),pages=Math.max(1,Math.ceil(rows.length/pageSize));
+        page=Math.min(page,pages-1);
+        $('#table').innerHTML=rows.length?table(['交易','开仓 UTC','平仓 UTC','持仓时长','离场原因','区间 BTC','净收益率','净盈亏 USDT'],rows.slice(page*pageSize,(page+1)*pageSize).map(t=>
+            `<tr data-id="${t.id}" class="${t.id===chosen?.id?'chosen':''}"><td><button aria-label="查看交易 ${t.id}">#${String(t.id).padStart(3,'0')}</button></td><td>${date(t.entryTime)}</td><td>${t.exitTime?date(t.exitTime):'未平仓'}</td><td>${duration(t.holdMin)}</td><td>${reasonLabel(t.reason)}</td><td>${signed(t.marketPct)}%</td><td class="${signClass(t.netPct)}">${signed(t.netPct)}%</td><td>${signed(t.net)}</td></tr>`).join('')):'<p class="empty">当前筛选下没有交易。</p>';
+        $('#pager').innerHTML=`<span>共 ${rows.length} 笔 · ${page+1} / ${pages} 页</span><button data-d="-1" ${page?'':'disabled'}>上一页</button><button data-d="1" ${page+1<pages?'':'disabled'}>下一页</button>`;
+    }
+    async function selectTrade(t,action='focus'){
+        if(!t) return;
+        chosen=t;chart.pick(t);
+        if(!filterTrades().includes(t)){$('#year').value='';$('#reason').value='';}
+        page=Math.max(0,Math.floor(filterTrades().indexOf(t)/pageSize));
+        detail();renderTable();
+        if(action==='zoom'){
+            const pending=chart.window('15M',(t.entryTime+t.markedUntil)/2,Math.max(85*900,1.8*(t.markedUntil-t.entryTime)));
+            renderPeriods();await pending;
+        }else if(action==='focus') await chart.focus(t);
+    }
+    $('#table').onclick=e=>{
+        const row=e.target.closest('tr[data-id]');if(row) selectTrade(report.trades[Number(row.dataset.id)-1]).catch(error);
+    };
+    $('#pager').onclick=e=>{const d=e.target.closest('[data-d]');if(d&&!d.disabled){page+=Number(d.dataset.d);renderTable();}};
+    $('#year').onchange=$('#reason').onchange=()=>{page=0;renderTable();};
+    $('#historyTab').onclick=()=>{tab='history';renderTable();};
+    $('#statsTab').onclick=()=>{tab='stats';renderTable();};
+    $('#prev').onclick=()=>selectTrade(report.trades[chosen.id-2]).catch(error);
+    $('#next').onclick=()=>selectTrade(report.trades[chosen.id]).catch(error);
+    async function loadVariant(variantId){
+        const id=++requestId,variant=manifest.variants.find(v=>v.id===variantId);
+        const data=await get(new URL(variant.file,manifestUrl));
+        if(id!==requestId) return;
+        const prior=chosen?.entryTime;
+        report=data;
+        renderRules();
+        chosen=prior?report.trades.reduce((a,b)=>!a||Math.abs(b.entryTime-prior)<Math.abs(a.entryTime-prior)?b:a,null):report.trades.at(-1);
+        chart.setTrades(report.trades,chosen);
+        $('#year').innerHTML='<option value="">全部</option>'+report.years.map(x=>`<option>${x.label}</option>`).reverse().join('');
+        $('#reason').innerHTML='<option value="">全部</option>'+[...new Set(report.trades.map(t=>t.reason))].sort().map(r=>`<option value="${r}">${reasonLabel(r)}</option>`).join('');
+        metrics();renderPeriods();detail();page=0;renderTable();
+        if(chosen) await selectTrade(chosen);
+        else await chart.window(chart.period,manifest.end-7*86400,14*86400);
+    }
+    $('#variant').onchange=e=>loadVariant(e.target.value).catch(error);
+    $('#variant').replaceChildren(...manifest.variants.map(v=>new Option(names[v.id],v.id)));
+    await loadVariant($('#variant').value);
+}
+
+main().catch(err=>{const el=document.querySelector('#error');el.hidden=false;el.textContent=err.message||String(err);document.querySelector('#load').hidden=true;});

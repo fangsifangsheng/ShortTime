@@ -1,0 +1,3 @@
+[
+  {"id": "hourly_white_green_exit", "versionCode": "A001", "name": "核心", "sma15Period": 60, "whiteGreenEntry": ["4H", "1H"]}
+]
