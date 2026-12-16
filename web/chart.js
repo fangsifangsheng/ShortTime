@@ -1,3 +1,5 @@
+import {chartTime, date, formatChartTime} from './time.js?v=20261217-6';
+
 const steps = {'5M':300, '15M':900, '1H':3600, '4H':14400, '1D':86400};
 
 export class PriceChart {
@@ -20,7 +22,7 @@ export class PriceChart {
             grid:{vertLines:{color:'#202629'},horzLines:{color:'#252b2e'}},
             timeScale:{borderColor:'#303638',timeVisible:true,secondsVisible:false,minBarSpacing:0.5},
             rightPriceScale:{borderColor:'#303638',scaleMargins:{top:.10,bottom:.10}},
-            localization:{locale:'en-GB',timeFormatter:t=>this.date(t,true)},
+            localization:{locale:'en-GB',timeFormatter:formatChartTime},
             crosshair:{mode:lib.CrosshairMode.Normal,vertLine:{color:'#8a877a'},horzLine:{color:'#8a877a'}},
         });
         this.series = this.chart.addSeries(lib.CandlestickSeries,{
@@ -36,8 +38,7 @@ export class PriceChart {
         this.axis = this.chart.timeScale();
         this.axis.subscribeVisibleLogicalRangeChange(range=>this.onRange(range));
         this.chart.subscribeCrosshairMove(p=>{
-            const bar=p.seriesData.get(this.series);
-            this.quote(bar && p.time ? [p.time,bar.open,bar.high,bar.low,bar.close] : this.lastVisible());
+            this.quote(p.seriesData.has(this.series) ? this.rows[p.logical] : this.lastVisible());
         });
         this.chart.subscribeClick(p=>{
             if (!p.point || !this.rows.length) return;
@@ -51,10 +52,6 @@ export class PriceChart {
             }
             if (best) this.onPick(best.tr,best.narrow);
         });
-    }
-    date(t,withTime=false) {
-        if (!Number.isFinite(t)) return '';
-        return new Date(t*1000).toISOString().slice(0,withTime?16:10).replace('T',' ');
     }
     get step() {return steps[this.period];}
     coordinates(tr) {
@@ -98,7 +95,7 @@ export class PriceChart {
         const el=document.querySelector('#ohlc');
         if (!row || row[1]==null) {el.textContent='';return;}
         const labels=['开','高','低','收'];
-        el.innerHTML=`<span>${this.date(row[0],this.period!=='1D')}</span>`+
+        el.innerHTML=`<span>${date(row[0])}</span>`+
             labels.map((l,i)=>`<span>${l} <b>${this.digits.format(row[i+1])}</b></span>`).join('');
     }
     times(range=this.axis.getVisibleLogicalRange()) {
@@ -131,9 +128,12 @@ export class PriceChart {
         this.rows=blocks.flat();
         this.first=this.rows[0][0];
         this.lo=lo;this.hi=hi;
-        this.series.setData(this.rows.map(([time,open,high,low,close])=>
-            open==null ? {time} : {time,open,high,low,close}));
-        this.lines.forEach((line,i)=>line.setData(this.rows.filter(r=>r[5+i]!=null).map(r=>({time:r[0],value:r[5+i]}))));
+        // Keep raw rows and trade coordinates on the same UTC timeline.
+        this.series.setData(this.rows.map(([timestamp,open,high,low,close])=>{
+            const time=chartTime(timestamp);
+            return open==null ? {time} : {time,open,high,low,close};
+        }));
+        this.lines.forEach((line,i)=>line.setData(this.rows.filter(r=>r[5+i]!=null).map(r=>({time:chartTime(r[0]),value:r[5+i]}))));
         this.redraw?.();
     }
     async window(period,middle,span) {
@@ -165,7 +165,9 @@ export class PriceChart {
         clearTimeout(this.timer);
         if (this.loading || !range || !this.rows.length) return;
         const [left,right]=this.times(range);
-        document.querySelector('#visibleDates').textContent=`${this.date(Math.max(left,this.manifest.start))} — ${this.date(Math.min(right,this.manifest.end))}`;
+        const startDate=date(Math.max(left,this.manifest.start)).slice(0,10);
+        const endDate=date(Math.min(right,this.manifest.end)).slice(0,10);
+        document.querySelector('#visibleDates').textContent=`${startDate} — ${endDate}`;
         this.quote(this.lastVisible());
         const chunks=this.manifest.candles[this.period];
         const lo=range.from<120?Math.max(0,this.lo-1):this.lo;

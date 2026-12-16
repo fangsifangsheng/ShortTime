@@ -3,9 +3,14 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ShortTime · 空环境复盘</title>
+<link rel="icon" href="favicon.ico?v=1" type="image/x-icon" sizes="16x16 32x32 48x48">
+<link rel="icon" href="icon-192.png" type="image/png" sizes="192x192">
+<link rel="apple-touch-icon" href="apple-touch-icon.png" sizes="180x180">
+<meta name="apple-mobile-web-app-title" content="ShortTime">
+<link rel="manifest" href="site.webmanifest">
 <link rel="stylesheet" href="style.css?v=20261216">
 <script defer src="vendor/lightweight-charts.js"></script>
-<script type="module" src="app.js?v=20261216-8"></script>
+<script type="module" src="app.js?v=20261217-6"></script>
 </head>
 <body>
 <header class="top"><div class="shell bar">
@@ -33,9 +38,9 @@
       <div id="averages"><span>EMA21</span><span>SMA60</span><span>SMA200</span></div>
       <div id="ohlc" class="ohlc" aria-live="off"></div>
       <div id="plot" aria-label="K 线与空单持仓区间"><div id="load">读取行情…</div></div>
-      <div class="chartfoot"><span id="visibleDates"></span><span>UTC · TradingView Lightweight Charts™</span></div>
+      <div class="chartfoot"><span id="visibleDates"></span><span>UTC+8 · TradingView Lightweight Charts™</span></div>
     </section>
-    <aside class="panel details"><div class="panelhead"><h2>交易详情</h2><div class="arrows"><button id="prev" aria-label="上一笔交易">←</button><button id="next" aria-label="下一笔交易">→</button></div></div><div id="detailBody"></div></aside>
+    <aside class="panel details"><div class="panelhead"><h2>交易详情 · UTC+8</h2><div class="arrows"><button id="prev" aria-label="上一笔交易">←</button><button id="next" aria-label="下一笔交易">→</button></div></div><div id="detailBody"></div></aside>
   </div>
   <section class="panel journal">
     <div class="panelhead"><div class="tabs"><button class="selected" id="historyTab">逐笔记录</button><button id="statsTab">分组统计</button></div>

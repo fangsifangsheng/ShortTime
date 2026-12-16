@@ -78,15 +78,12 @@ class SignalClockTest(unittest.TestCase):
 
     def test_core_entry(self):
         h = self.hourly
-        sma = self.frames["4H"].sma60
-        falling = (sma.diff() < 0) & (sma.diff().shift() < 0)
         hour_change = self.frames["1H"].sma200.diff()
         expected = ((h.weekClose < h.weekEma21) & (h.weekClose < h.weekSma60) & (h.w_dif < h.w_prevDif) &
-                    falling.reindex(h.index, method="ffill", fill_value=False) &
-                    (hour_change < 0) & (hour_change.shift() < 0) &
+                    (hour_change < 0) &
                     (h.d_close < h.d_ema21) & (h.d_ema21 < h.d_sma60) &
                     (h.d_dif < h.d_prevDif) & (h.f_close < h.f_ema21) & (h.f_ema21 < h.f_sma60) &
-                    (h.f_dif < h.f_signal) & (h.h_ema21 < h.h_sma200) & (h.h_ema21 < h.h_sma60) &
+                    (h.f_dif < h.f_signal) & (h.h_ema21 < h.h_sma200) &
                     (h.f_sma60 < h.f_sma200) & (h.h_sma60 < h.h_sma200) & (h.m_ema21 < h.m_sma60))
         np.testing.assert_array_equal(expected, h.entry)
         self.assertTrue(expected.any())
@@ -95,6 +92,24 @@ class SignalClockTest(unittest.TestCase):
                             ("f_sma60", "f_sma200"), ("h_sma60", "h_sma200")):
             equal = passing.copy()
             equal[right] = equal[left]
+            self.assertFalse(core_entry(equal).any())
+
+    def test_core_requires_four_hour_yellow_white_and_allows_either_hourly_order(self):
+        rows = self.hourly.loc[self.hourly.entry].head(6).copy()
+        rows["f_close"] = 8.
+        rows["f_ema21"] = [9., 10., 11., 9., 9., 11.]
+        rows["f_sma60"] = 10.
+        rows["f_sma200"] = 12.
+        rows["h_ema21"] = [9., 9., 9., 10., 11., 11.]
+        rows["h_sma60"] = 10.
+        rows["h_sma200"] = 12.
+        rows["ma200Previous"] = 13.
+        self.assertEqual(np.flatnonzero(core_entry(rows)).tolist(), [0, 3, 4])
+        for left, right in (("f_close", "f_ema21"), ("f_sma60", "f_sma200"),
+                            ("h_ema21", "h_sma200"), ("h_sma60", "h_sma200"),
+                            ("d_ema21", "d_sma60"), ("m_ema21", "m_sma60")):
+            equal = rows.copy()
+            equal[left] = equal[right]
             self.assertFalse(core_entry(equal).any())
 
     def test_core_requires_both_weekly_averages_and_falling_dif(self):
@@ -113,48 +128,44 @@ class SignalClockTest(unittest.TestCase):
         columns = ["ema21", "sma60", "sma200"]
         small.loc[times, columns] = [[10, 11, 9], [10, 9, 11], [10, 10, 10], [10, 11, 12]]
         small.loc[times-900, columns] = [15, 16, 17]
+        small.loc[times, "dif"] = small.loc[times, "signal"] + 1
         small.loc[times+900, columns] = [5, 4, 3]
         hours = variant_clocks({**self.frames, "15M": small}, self.history)[CORE_VARIANT]
+        self.assertTrue(hours.index.equals(self.frames["1H"].index))
         self.assertEqual(hours.entry.loc[times].tolist(), [True, False, False, True])
         pd.testing.assert_series_equal(hours.m_ema21, small.ema21.loc[hours.index], check_names=False)
         pd.testing.assert_series_equal(hours.m_sma60, small.sma60.loc[hours.index], check_names=False)
 
-    def test_two_declines_use_three_closed_four_hour_averages(self):
-        # Keep the core eligible across two consecutive 4H closes.
+    def test_four_hour_average_slope_does_not_gate_entry(self):
         eligible = self.hourly.entry.rolling(8).sum().eq(8)
         ends = eligible.index[eligible & (eligible.index % 14400 == 3*3600)]
         at = int(ends[0]) - 7*3600
         times = at + np.arange(8)*3600
         four = self.frames["4H"].copy()
         frames = {**self.frames, "4H": four}
-        for values, passes in (([12., 12., 11., 10.], True), ([12., 12., 11., 11.], False),
-                               ([12., 12., 12., 11.], False), ([12., 12., 13., 11.], False)):
-            with self.subTest(values=values):
-                four.loc[[at-28800, at-14400, at, at+14400], "sma60"] = values
-                clocks = variant_clocks(frames, self.history)
-                falling = clocks[CORE_VARIANT].loc[times]
-                self.assertEqual(falling.entry.tolist(), [False]*4 + [passes]*4)
-                self.assertEqual(falling.closedFourTime.tolist(), [at]*4 + [at+14400]*4)
-                trades = intervals(frames, falling, at+8*3600, start=at)
-                self.assertEqual([t["entryTime"] for t in trades], [at+14400] if passes else [])
+        four.loc[[at-14400, at, at+14400], "sma60"] = [40000., 40000., 40001.]
+        hours = variant_clocks(frames, self.history)[CORE_VARIANT].loc[times]
+        self.assertTrue(hours.entry.all())
+        [trade] = intervals(frames, hours, at+8*3600, start=at)
+        self.assertEqual(trade["entryTime"], at)
+        self.assertNotIn("fourFalling", trade["facts"])
 
-    def test_core_ma200_declines_use_three_closed_hourly_bars(self):
+    def test_ma200_declines_use_closed_hourly_bars(self):
         eligible = self.hourly.entry.rolling(8).sum().eq(8)
         ends = eligible.index[eligible & (eligible.index % 14400 == 3*3600)]
         at = int(ends[0]) - 7*3600
         times = at + np.arange(8)*3600
-        frames = {**self.frames, "4H": self.frames["4H"].copy(), "1H": self.frames["1H"].copy()}
-        # The first 4H pair is equal while the hourly average already falls twice.
-        frames["4H"].loc[at + np.arange(-2, 2)*14400, "sma200"] = [80004, 80004, 80003, 80002]
-        frames["1H"].loc[at + np.arange(-2, 8)*3600, "sma200"] = [
-            80006, 80005, 80004, 80004, 80003, 80002, 80001, 80002, 80001, 80000]
-        clocks = variant_clocks(frames, self.history)
-        self.assertEqual(set(clocks), {CORE_VARIANT})
-        hours = clocks[CORE_VARIANT].loc[times]
-        self.assertEqual(hours.entry.tolist(), [True, False, False, True, True, False, False, True])
+        frames = {**self.frames, "1H": self.frames["1H"].copy()}
+        frames["1H"].loc[at + np.arange(-1, 8)*3600, "sma200"] = [
+            80005, 80004, 80004, 80003, 80002, 80001, 80002, 80001, 80000]
+        hours = variant_clocks(frames, self.history)[CORE_VARIANT].loc[times]
+        self.assertEqual(hours.entry.tolist(), [True, False, True, True, True, False, True, True])
         np.testing.assert_array_equal(hours.sampleTime, times)
         np.testing.assert_array_equal(hours.ma200Previous, frames["1H"].sma200.loc[times-3600])
-        np.testing.assert_array_equal(hours.ma200TwoBack, frames["1H"].sma200.loc[times-7200])
+        # A decline immediately following a flat hour is sufficient to open.
+        [trade] = intervals(frames, hours, at+8*3600, start=at+3600)
+        self.assertEqual(trade["entryTime"], at+7200)
+        self.assertEqual(trade["facts"]["ma200Falling"], dict(sampleTime=at+7200, sma200=80003, previous=80004))
 
     def test_missing_five_bar_preserves_time_and_counts_only_real_closes(self):
         mark = np.repeat(np.arange(1., 1441.)[:, None], 4, axis=1)
@@ -304,9 +315,12 @@ class ExecutionTest(unittest.TestCase):
         for v in manifest["variants"]:
             data = json.loads((manifest_path.parent/v["file"]).read_text(encoding="utf8"))
             for source in (v, data):
+                self.assertNotIn("macdEntry", source)
+                self.assertEqual(source["skipYellowWhite"], "1H")
                 self.assertEqual(source["weeklyFilters"], ["ema21", "sma60"])
-                self.assertIs(source["fourFalling"], True)
+                self.assertIs(source["fourFalling"], False)
                 self.assertEqual(source["ma200Falling"], "1H")
+                self.assertEqual(source["ma200Declines"], 1)
             self.assertEqual(data["symbol"], symbol)
             self.assertEqual(data["summary"], v["summary"])
             self.assertEqual(len(data["trades"]), v["summary"]["count"]+v["summary"]["openCount"])
@@ -319,12 +333,14 @@ class ExecutionTest(unittest.TestCase):
             equity = INITIAL
             prev_end = manifest["start"]
             for t in data["trades"]:
+                self.assertNotIn("macdEntry", t["facts"])
                 small = t["facts"]["smallFilter"]
                 self.assertEqual(small["sampleTime"], t["entryTime"])
                 self.assertLess(t["facts"]["small"][0], small["sma"])
                 w,d,f,h = [t["facts"][k] for k in ("week","day","four","hour")]
                 self.assertTrue(w[0]<w[1] and d[0]<d[1]<d[2] and d[3]<d[4])
-                self.assertTrue(f[0]<f[1]<f[2] and f[3]<f[4] and h[0]<h[1] and h[0]<h[2])
+                self.assertTrue(f[0]<f[1] and f[3]<f[4] and h[0]<h[2])
+                self.assertLess(f[1], f[2])
                 wg = t["facts"]["fourWhiteGreen"]
                 self.assertAlmostEqual(wg["sma60"], f[2], places=6)
                 self.assertLess(wg["sma60"], wg["sma200"])
@@ -337,17 +353,14 @@ class ExecutionTest(unittest.TestCase):
                     "week": t["entryTime"]//86400*86400, "day": t["entryTime"]//14400*14400})
                 self.assertEqual(t["facts"]["sampleTime"], t["entryTime"])
                 self.assertEqual(t["facts"]["dayPriceSampleTime"], t["entryTime"]//14400*14400)
-                trend = t["facts"]["fourFalling"]
-                self.assertEqual(trend["sampleTime"], t["entryTime"]//14400*14400)
-                self.assertLess(trend["sma60"], trend["previous"])
-                self.assertLess(trend["previous"], trend["twoBack"])
+                self.assertNotIn("fourFalling", t["facts"])
                 trend = t["facts"]["ma200Falling"]
+                self.assertEqual(set(trend), {"sampleTime", "sma200", "previous"})
                 self.assertEqual(trend["sampleTime"], t["entryTime"])
                 self.assertAlmostEqual(trend["sma200"], h[2], places=6)
                 self.assertLess(trend["sma200"], trend["previous"])
-                self.assertLess(trend["previous"], trend["twoBack"])
                 self.assertGreaterEqual(t["entryTime"],prev_end)
-                self.assertEqual(t["entryTime"]%3600,0)
+                self.assertEqual(t["entryTime"] % 3600, 0)
                 self.assertEqual(t["entrySignalMs"],t["entryTime"]*1000-1)
                 quantity=equity/t["entryPrice"]
                 gross=quantity*(t["entryPrice"]-t["valuationPrice"])

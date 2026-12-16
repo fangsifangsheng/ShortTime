@@ -65,13 +65,14 @@ def provisional(frames, label, samples):
 
 
 def core_entry(h):
-    return ((h.weekClose < h.weekEma21) & (h.weekClose < h.weekSma60) & (h.w_dif < h.w_prevDif) &
-            (h.d_close < h.d_ema21) & (h.d_ema21 < h.d_sma60) & (h.d_dif < h.d_prevDif) &
-            (h.closedFourSma60 < h.previousFourSma60) & (h.previousFourSma60 < h.twoBackFourSma60) &
-            (h.f_close < h.f_ema21) & (h.f_ema21 < h.f_sma60) & (h.f_sma60 < h.f_sma200) &
-            (h.f_dif < h.f_signal) & (h.h_ema21 < h.h_sma200) & (h.h_ema21 < h.h_sma60) &
-            (h.h_sma60 < h.h_sma200) & (h.h_sma200 < h.ma200Previous) &
-            (h.ma200Previous < h.ma200TwoBack) & (h.m_ema21 < h.m_sma60))
+    return (
+        (h.weekClose < h.weekEma21) & (h.weekClose < h.weekSma60) & (h.w_dif < h.w_prevDif) &
+        (h.d_close < h.d_ema21) & (h.d_ema21 < h.d_sma60) & (h.d_dif < h.d_prevDif) &
+        (h.f_close < h.f_ema21) & (h.f_ema21 < h.f_sma60) & (h.f_sma60 < h.f_sma200) &
+        (h.f_dif < h.f_signal) &
+        (h.h_ema21 < h.h_sma200) & (h.h_sma60 < h.h_sma200) &
+        (h.h_sma200 < h.ma200Previous) & (h.m_ema21 < h.m_sma60)
+    )
 
 
 def hour_decisions(frames, weekly_history):
@@ -87,15 +88,9 @@ def hour_decisions(frames, weekly_history):
     daily = provisional(frames, "1D", closed_four).add_prefix("d_")
     daily["d_difTime"] = daily.index
     daily["dayPriceSampleTime"] = daily.index
-    # Shift before expanding the completed 4H samples to hourly decisions.
-    daily["closedFourTime"] = closed_four.index
-    daily["closedFourSma60"] = closed_four.sma60
-    daily["previousFourSma60"] = closed_four.sma60.shift()
-    daily["twoBackFourSma60"] = closed_four.sma60.shift(2)
     out = weekly.reindex(h.index, method="ffill").join(daily.reindex(h.index, method="ffill"))
     out["sampleTime"] = h.index
     out["ma200Previous"] = h.sma200.shift()
-    out["ma200TwoBack"] = h.sma200.shift(2)
     four = provisional(frames, "4H", h)
     for prefix, frame, cols in (
         ("f", four, ["close", "ema21", "sma60", "sma200", "dif", "signal", "prevDif"]),
@@ -129,10 +124,8 @@ def entry_facts(row, small):
     facts["dayPriceSampleTime"] = int(row.dayPriceSampleTime)
     facts["smallFilter"] = dict(sampleTime=int(small.name), sma=float(row.m_sma60))
     facts["fourWhiteGreen"] = dict(sma60=float(row.f_sma60), sma200=float(row.f_sma200))
-    facts["fourFalling"] = dict(sampleTime=int(row.closedFourTime), sma60=float(row.closedFourSma60),
-                                previous=float(row.previousFourSma60), twoBack=float(row.twoBackFourSma60))
     facts["ma200Falling"] = dict(sampleTime=int(row.sampleTime), sma200=float(row.h_sma200),
-                                 previous=float(row.ma200Previous), twoBack=float(row.ma200TwoBack))
+                                 previous=float(row.ma200Previous))
     return facts
 
 

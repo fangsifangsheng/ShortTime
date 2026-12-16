@@ -16,7 +16,7 @@ from strategy import PERIODS, hour_decisions, intervals, make_frames
 
 INITIAL, FEE = 10000.0, 0.0004
 UTC = timezone.utc
-CORE_VARIANT = "hour_sma200_falling"
+CORE_VARIANT = "without_hour_yellow_white"
 
 
 def write_json(path, obj):
@@ -120,18 +120,24 @@ def registered_versions():
             raise ValueError(f"Invalid strategy registration: {row!r}")
         if not re.fullmatch(r"[A-Z]+[0-9]{3,}", code) or code in used_codes:
             raise ValueError(f"Invalid or duplicate strategy version code: {code!r}")
-        if row.get("weeklyFilters") != ["ema21", "sma60"] or row.get("fourFalling") is not True:
+        if row.get("weeklyFilters") != ["ema21", "sma60"] or row.get("fourFalling") is not False:
             raise ValueError(f"Invalid weekly or 4H entry filters: {code}")
-        if row.get("ma200Falling") != "1H":
-            raise ValueError(f"Invalid MA200 timeframe: {code}")
+        declines = row.get("ma200Declines")
+        if row.get("ma200Falling") != "1H" or type(declines) is not int or declines != 1:
+            raise ValueError(f"Expected one closed 1H MA200 decline: {code}")
+        if row.get("skipYellowWhite") != "1H" or row.get("macdEntry") is not None:
+            raise ValueError(f"Invalid entry filters for the hourly core: {code}")
         by_id[variant] = row
         used_codes.add(code)
+    core = by_id.get(CORE_VARIANT)
+    if not core or core["versionCode"] != "A001" or core["name"] != "核心":
+        raise ValueError(f"Missing A001 core strategy in {path.name}")
     return by_id
 
 
 def prefix_check(mark, frames, clocks, weekly_history, repairs, versions):
     # Truncate inside a day AND a week. Future final bars must have no influence.
-    cut = TRADE_START + 387*86400 + 13*3600
+    cut = TRADE_START + 387*86400 + 13*3600 + 2*PERIODS["15M"]
     prefix = make_frames(mark[:(cut-START)//60], repairs)
     for variant, first in variant_clocks(prefix, weekly_history, versions).items():
         full = clocks[variant]
@@ -166,12 +172,12 @@ def publish_market(dest, symbol, end, versions):
         closed = [t for t in trades if t["exitTime"] is not None]
         sample = (h.index >= TRADE_START) & (h.index < end)
         edges = h.entry & ~h.entry.shift(fill_value=False)
+        version = versions[variant]
         metrics = dict(**summarize(closed), qualifiedHours=int(h.entry[sample].sum()),
                        entryEdges=int(edges[sample].sum()), totalPct=(cash/INITIAL-1)*100, maxDD=dd,
                        equity=cash, openCount=len(trades)-len(closed),
                        exposure=100*sum(t["holdMin"]*60 for t in trades)/(end-TRADE_START))
         by_year = group_stats(closed, lambda t: str(datetime.fromtimestamp(t["entryTime"], UTC).year))
-        version = versions[variant]
         report = dict(**version, symbol=symbol, summary=metrics, trades=trades, years=by_year,
                       reasons=group_stats(closed, lambda t: t["reason"]))
         file = f"trades-{variant}.json"

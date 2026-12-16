@@ -1,3 +1,3 @@
 [
-  {"id": "hour_sma200_falling", "versionCode": "A001", "name": "核心", "weeklyFilters": ["ema21", "sma60"], "fourFalling": true, "ma200Falling": "1H", "sma15Period": 60, "whiteGreenEntry": ["4H", "1H"]}
+  {"id": "without_hour_yellow_white", "versionCode": "A001", "name": "核心", "weeklyFilters": ["ema21", "sma60"], "fourFalling": false, "ma200Falling": "1H", "ma200Declines": 1, "sma15Period": 60, "whiteGreenEntry": ["4H", "1H"], "skipYellowWhite": "1H"}
 ]
