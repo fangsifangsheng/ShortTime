@@ -10,19 +10,22 @@ from pathlib import Path
 
 import numpy as np
 
-from market import CACHE, END, FILES, ROOT, START, TRADE_START, funding, mark_minutes_and_weekly_warmup, minutes
+from market import (FILES, ROOT, START, TRADE_START, funding, latest_end, mark_bar_repairs,
+                    mark_minutes_and_weekly_warmup, minutes)
 from strategy import PERIODS, hour_decisions, intervals, make_frames
 
 INITIAL, FEE = 10000.0, 0.0004
 UTC = timezone.utc
-CORE_VARIANT = "hourly_white_green_exit"
+CORE_VARIANT = "hour_sma200_falling"
 
 
 def write_json(path, obj):
     path.write_text(json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False), encoding="utf-8")
 
 
-def price_trades(trades, mark, last, rates, end=END):
+def price_trades(trades, mark, last, rates, end=None):
+    if end is None:
+        end = START + len(mark)*60
     cash = peak = INITIAL
     dd = 0.0
     stamps = rates.fundingTime.to_numpy(dtype=np.int64)
@@ -33,6 +36,8 @@ def price_trades(trades, mark, last, rates, end=END):
     for tr in trades:
         start, stop = tr["entryTime"], tr["exitTime"] or end
         left, right = (start-START)//60, (stop-START)//60
+        if not np.isfinite(mark[left:right, 3]).all():
+            raise ValueError(f"Missing mark during position opened at {start}")
         closed = tr["exitTime"] is not None
         entry = float(last[left, 0])
         exit_px = float(last[right, 0]) if closed else float(mark[right-1, 3])
@@ -80,7 +85,7 @@ def group_stats(trades, key):
 
 def publish_candles(dest, frames):
     out = {}
-    for name in ("15M", "1H", "4H", "1D"):
+    for name in ("5M", "15M", "1H", "4H", "1D"):
         sec = PERIODS[name]
         f = frames[name]
         f = f.loc[f.index-sec >= TRADE_START, ["open", "high", "low", "close", "ema21", "sma60", "sma200"]]
@@ -96,11 +101,15 @@ def publish_candles(dest, frames):
     return out
 
 
-def variant_clocks(frames, weekly_history):
+def variant_clocks(frames, weekly_history, versions=None):
+    if versions is None:
+        versions = registered_versions()
+    if versions.keys() != {CORE_VARIANT}:
+        raise ValueError("Registered strategies do not match the available decision clocks")
     return {CORE_VARIANT: hour_decisions(frames, weekly_history)}
 
 
-def registered_versions(active_ids):
+def registered_versions():
     path = ROOT / "web/strategy-versions.json"
     rows = json.loads(path.read_text(encoding="utf-8"))
     by_id = {}
@@ -111,19 +120,20 @@ def registered_versions(active_ids):
             raise ValueError(f"Invalid strategy registration: {row!r}")
         if not re.fullmatch(r"[A-Z]+[0-9]{3,}", code) or code in used_codes:
             raise ValueError(f"Invalid or duplicate strategy version code: {code!r}")
+        if row.get("weeklyFilters") != ["ema21", "sma60"] or row.get("fourFalling") is not True:
+            raise ValueError(f"Invalid weekly or 4H entry filters: {code}")
+        if row.get("ma200Falling") != "1H":
+            raise ValueError(f"Invalid MA200 timeframe: {code}")
         by_id[variant] = row
         used_codes.add(code)
-    missing = set(active_ids) - by_id.keys()
-    if missing:
-        raise ValueError(f"Register a version code in {path.name} for: {sorted(missing)}")
     return by_id
 
 
-def prefix_check(mark, frames, clocks, weekly_history):
+def prefix_check(mark, frames, clocks, weekly_history, repairs, versions):
     # Truncate inside a day AND a week. Future final bars must have no influence.
-    cut = TRADE_START + 367*86400 + 13*3600
-    prefix = make_frames(mark[:(cut-START)//60])
-    for variant, first in variant_clocks(prefix, weekly_history).items():
+    cut = TRADE_START + 387*86400 + 13*3600
+    prefix = make_frames(mark[:(cut-START)//60], repairs)
+    for variant, first in variant_clocks(prefix, weekly_history, versions).items():
         full = clocks[variant]
         if not first.equals(full.loc[:cut]):
             raise ValueError(f"{variant}: decision prefix changed")
@@ -131,50 +141,61 @@ def prefix_check(mark, frames, clocks, weekly_history):
             raise ValueError(f"{variant}: interval prefix changed")
 
 
-def main():
-    CACHE.mkdir(exist_ok=True)
-    mark, mark_patches, weekly_history = mark_minutes_and_weekly_warmup()
-    last, last_patches = minutes("last")
-    rates = funding()
-    frames = make_frames(mark)
-    clocks = variant_clocks(frames, weekly_history)
+def publish_market(dest, symbol, end, versions):
+    dest.mkdir()
+    mark, mark_patches, weekly_history = mark_minutes_and_weekly_warmup(symbol, end)
+    last, last_patches = minutes(symbol, "last", end)
+    rates = funding(symbol, end)
+    repairs = mark_bar_repairs(symbol, mark, PERIODS)
+    frames = make_frames(mark, repairs)
+    clocks = variant_clocks(frames, weekly_history, versions)
     if clocks[CORE_VARIANT].loc[TRADE_START-3600:, "weekSma60"].isna().any():
         raise ValueError("Weekly SMA60 is missing in the trading sample")
-    versions = registered_versions(clocks)
-    prefix_check(mark, frames, clocks, weekly_history)
+    prefix_check(mark, frames, clocks, weekly_history, repairs, versions)
+    chunks = publish_candles(dest, frames)
+    manifest = dict(schema=7, symbol=symbol, start=TRADE_START, end=end, warmup=START,
+                    initial=INITIAL, fee=FEE, candles=chunks, variants=[], sources=FILES[symbol],
+                    repairs={"mark": mark_patches, "last": last_patches},
+                    missingMarkMinutes=int(np.isnan(mark[:, 0]).sum()),
+                    exchangeBarCloses={label: bars.dropna().index.tolist() for label, bars in repairs.items()},
+                    missingFiveOpens=(frames["5M"].index[frames["5M"].close.isna()] - PERIODS["5M"]).tolist(),
+                    fundingEvents=len(rates), prefixValidated=True, weeklySmaHistoryStart=int(weekly_history.index[0]))
+    for variant, h in clocks.items():
+        trades = intervals(frames, h, end)
+        cash, dd, fallback = price_trades(trades, mark, last, rates, end)
+        closed = [t for t in trades if t["exitTime"] is not None]
+        sample = (h.index >= TRADE_START) & (h.index < end)
+        edges = h.entry & ~h.entry.shift(fill_value=False)
+        metrics = dict(**summarize(closed), qualifiedHours=int(h.entry[sample].sum()),
+                       entryEdges=int(edges[sample].sum()), totalPct=(cash/INITIAL-1)*100, maxDD=dd,
+                       equity=cash, openCount=len(trades)-len(closed),
+                       exposure=100*sum(t["holdMin"]*60 for t in trades)/(end-TRADE_START))
+        by_year = group_stats(closed, lambda t: str(datetime.fromtimestamp(t["entryTime"], UTC).year))
+        version = versions[variant]
+        report = dict(**version, symbol=symbol, summary=metrics, trades=trades, years=by_year,
+                      reasons=group_stats(closed, lambda t: t["reason"]))
+        file = f"trades-{variant}.json"
+        write_json(dest/file, report)
+        manifest["variants"].append(dict(**version, file=file, summary=metrics))
+        manifest["fundingPriceFallbacks"] = fallback
+        print(f"{symbol} {version['versionCode']}: {json.dumps(metrics, ensure_ascii=False)}", flush=True)
+    write_json(dest/"manifest.json", manifest)
+
+
+def main():
+    versions = registered_versions()
+    end = latest_end()
+    print(f"Exclusive end: {datetime.fromtimestamp(end, UTC)}", flush=True)
     root = ROOT / "web/data"
     root.mkdir(parents=True, exist_ok=True)
     # Immutable generation + atomic pointer prevents readers mixing two runs.
     with tempfile.TemporaryDirectory(dir=root) as temp:
         dest = Path(temp)
-        chunks = publish_candles(dest, frames)
-        manifest = dict(schema=7, symbol="BTCUSDT", start=TRADE_START, end=END, warmup=START,
-                        initial=INITIAL, fee=FEE, candles=chunks, variants=[],
-                        sources=FILES, repairs={"mark":mark_patches, "last":last_patches},
-                        fundingEvents=len(rates), prefixValidated=True, weeklySmaHistoryStart=int(weekly_history.index[0]))
-        for variant, h in clocks.items():
-            trades = intervals(frames, h, END)
-            cash, dd, fallback = price_trades(trades, mark, last, rates)
-            closed = [t for t in trades if t["exitTime"] is not None]
-            sample = (h.index >= TRADE_START) & (h.index < END)
-            edges = h.entry & ~h.entry.shift(fill_value=False)
-            metrics = dict(**summarize(closed), qualifiedHours=int(h.entry[sample].sum()),
-                           entryEdges=int(edges[sample].sum()), totalPct=(cash/INITIAL-1)*100, maxDD=dd,
-                           equity=cash, openCount=len(trades)-len(closed),
-                           exposure=100*sum(t["holdMin"]*60 for t in trades)/(END-TRADE_START))
-            by_year = group_stats(closed, lambda t: str(datetime.fromtimestamp(t["entryTime"], UTC).year))
-            version = versions[variant]
-            report = dict(**version, summary=metrics, trades=trades, years=by_year,
-                          reasons=group_stats(closed, lambda t: t["reason"]))
-            file = f"trades-{variant}.json"
-            write_json(dest/file, report)
-            manifest["variants"].append(dict(**version, file=file, summary=metrics))
-            manifest["fundingPriceFallbacks"] = fallback
-            print(f"{version['versionCode']} {variant}: {json.dumps(metrics, ensure_ascii=False)}", flush=True)
-        write_json(dest/"manifest.json", manifest)
+        for symbol in FILES:
+            publish_market(dest/symbol, symbol, end, versions)
         digest = hashlib.sha256()
-        for file in sorted(dest.glob("*.json")):
-            digest.update(file.name.encode())
+        for file in sorted(dest.rglob("*.json")):
+            digest.update(file.relative_to(dest).as_posix().encode())
             digest.update(file.read_bytes())
         name = "run-"+digest.hexdigest()[:16]
         target = root/name
@@ -186,7 +207,8 @@ def main():
                     raise
         # A separate temp file also permits independent readers during a rebuild.
         with tempfile.NamedTemporaryFile(dir=root, delete=False, mode="w", encoding="utf-8") as f:
-            json.dump({"manifest": f"{name}/manifest.json"}, f)
+            markets = {s: f"{name}/{s}/manifest.json" for s in FILES}
+            json.dump({"manifest": markets["BTCUSDT"], "markets": markets}, f)
         os.replace(f.name, root/"current.json")
         print(f"Published {target}")
 

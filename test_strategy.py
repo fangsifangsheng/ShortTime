@@ -78,7 +78,12 @@ class SignalClockTest(unittest.TestCase):
 
     def test_core_entry(self):
         h = self.hourly
+        sma = self.frames["4H"].sma60
+        falling = (sma.diff() < 0) & (sma.diff().shift() < 0)
+        hour_change = self.frames["1H"].sma200.diff()
         expected = ((h.weekClose < h.weekEma21) & (h.weekClose < h.weekSma60) & (h.w_dif < h.w_prevDif) &
+                    falling.reindex(h.index, method="ffill", fill_value=False) &
+                    (hour_change < 0) & (hour_change.shift() < 0) &
                     (h.d_close < h.d_ema21) & (h.d_ema21 < h.d_sma60) &
                     (h.d_dif < h.d_prevDif) & (h.f_close < h.f_ema21) & (h.f_ema21 < h.f_sma60) &
                     (h.f_dif < h.f_signal) & (h.h_ema21 < h.h_sma200) & (h.h_ema21 < h.h_sma60) &
@@ -92,6 +97,15 @@ class SignalClockTest(unittest.TestCase):
             equal[right] = equal[left]
             self.assertFalse(core_entry(equal).any())
 
+    def test_core_requires_both_weekly_averages_and_falling_dif(self):
+        rows = self.hourly.loc[self.hourly.entry].head(4).copy()
+        rows["weekClose"] = 100.
+        rows["weekEma21"] = [101., 101., 100., 101.]
+        rows["weekSma60"] = [101., 100., 101., 101.]
+        rows["w_prevDif"] = 2.
+        rows["w_dif"] = [1., 1., 1., 2.]
+        self.assertEqual(core_entry(rows).tolist(), [True, False, False, False])
+
     def test_15m_yellow_white_at_hour_close(self):
         small = self.frames["15M"].copy()
         times = self.hourly.index[self.hourly.entry][:4]
@@ -104,6 +118,64 @@ class SignalClockTest(unittest.TestCase):
         self.assertEqual(hours.entry.loc[times].tolist(), [True, False, False, True])
         pd.testing.assert_series_equal(hours.m_ema21, small.ema21.loc[hours.index], check_names=False)
         pd.testing.assert_series_equal(hours.m_sma60, small.sma60.loc[hours.index], check_names=False)
+
+    def test_two_declines_use_three_closed_four_hour_averages(self):
+        # Keep the core eligible across two consecutive 4H closes.
+        eligible = self.hourly.entry.rolling(8).sum().eq(8)
+        ends = eligible.index[eligible & (eligible.index % 14400 == 3*3600)]
+        at = int(ends[0]) - 7*3600
+        times = at + np.arange(8)*3600
+        four = self.frames["4H"].copy()
+        frames = {**self.frames, "4H": four}
+        for values, passes in (([12., 12., 11., 10.], True), ([12., 12., 11., 11.], False),
+                               ([12., 12., 12., 11.], False), ([12., 12., 13., 11.], False)):
+            with self.subTest(values=values):
+                four.loc[[at-28800, at-14400, at, at+14400], "sma60"] = values
+                clocks = variant_clocks(frames, self.history)
+                falling = clocks[CORE_VARIANT].loc[times]
+                self.assertEqual(falling.entry.tolist(), [False]*4 + [passes]*4)
+                self.assertEqual(falling.closedFourTime.tolist(), [at]*4 + [at+14400]*4)
+                trades = intervals(frames, falling, at+8*3600, start=at)
+                self.assertEqual([t["entryTime"] for t in trades], [at+14400] if passes else [])
+
+    def test_core_ma200_declines_use_three_closed_hourly_bars(self):
+        eligible = self.hourly.entry.rolling(8).sum().eq(8)
+        ends = eligible.index[eligible & (eligible.index % 14400 == 3*3600)]
+        at = int(ends[0]) - 7*3600
+        times = at + np.arange(8)*3600
+        frames = {**self.frames, "4H": self.frames["4H"].copy(), "1H": self.frames["1H"].copy()}
+        # The first 4H pair is equal while the hourly average already falls twice.
+        frames["4H"].loc[at + np.arange(-2, 2)*14400, "sma200"] = [80004, 80004, 80003, 80002]
+        frames["1H"].loc[at + np.arange(-2, 8)*3600, "sma200"] = [
+            80006, 80005, 80004, 80004, 80003, 80002, 80001, 80002, 80001, 80000]
+        clocks = variant_clocks(frames, self.history)
+        self.assertEqual(set(clocks), {CORE_VARIANT})
+        hours = clocks[CORE_VARIANT].loc[times]
+        self.assertEqual(hours.entry.tolist(), [True, False, False, True, True, False, False, True])
+        np.testing.assert_array_equal(hours.sampleTime, times)
+        np.testing.assert_array_equal(hours.ma200Previous, frames["1H"].sma200.loc[times-3600])
+        np.testing.assert_array_equal(hours.ma200TwoBack, frames["1H"].sma200.loc[times-7200])
+
+    def test_missing_five_bar_preserves_time_and_counts_only_real_closes(self):
+        mark = np.repeat(np.arange(1., 1441.)[:, None], 4, axis=1)
+        missing = START + 201*300
+        gap = pd.DataFrame(np.nan, index=[missing], columns=["open", "high", "low", "close"])
+        five = make_frames(mark, {"5M": gap})["5M"]
+        self.assertTrue(five.loc[missing].isna().all())
+        next_close = five.loc[missing+300]
+        self.assertAlmostEqual(next_close.sma200, (sum(range(10, 1001, 5)) + 1010)/200)
+        self.assertAlmostEqual(next_close.ema21, (10*five.loc[missing-300, "ema21"]+1010)/11)
+
+    def test_combined_four_hour_exit_prevents_same_close_reentry(self):
+        at = START+28*7*86400
+        stop = at+14400
+        hours = self.hourly.loc[at:stop+3600].copy()
+        hours["entry"] = hours.index.isin([at, stop])
+        hours["exitA"] = hours["exitD"] = hours.index == stop
+        [pending] = intervals(self.frames, hours, stop, start=at)
+        self.assertIsNone(pending["exitTime"])
+        [trade] = intervals(self.frames, hours, stop+3600, start=at)
+        self.assertEqual((trade["exitTime"], trade["reason"]), (stop, "A+D"))
 
     def test_slower_dif_uses_last_sample_and_its_previous_complete_period(self):
         sampled = self.hourly
@@ -208,14 +280,36 @@ class ExecutionTest(unittest.TestCase):
 
     def test_published_fills_and_gates(self):
         index = ROOT/"web/data"
-        manifest_path = index/json.loads((index/"current.json").read_text(encoding="utf8"))["manifest"]
+        current = json.loads((index/"current.json").read_text(encoding="utf8"))
+        self.assertEqual(set(current["markets"]), {"BTCUSDT", "ETHUSDT"})
+        self.assertEqual(current["manifest"], current["markets"]["BTCUSDT"])
+        windows = set()
+        for symbol, path in current["markets"].items():
+            with self.subTest(symbol=symbol):
+                windows.add(self.check_market(index/path, symbol))
+        self.assertEqual(len(windows), 1)
+
+    def check_market(self, manifest_path, symbol):
         manifest = json.loads(manifest_path.read_text(encoding="utf8"))
-        codes = {v["id"]: v["versionCode"] for v in manifest["variants"]}
-        self.assertEqual(len(set(codes.values())), len(manifest["variants"]))
-        self.assertEqual(codes, {CORE_VARIANT: "A001"})
-        self.assertEqual(manifest["variants"][0]["name"], "核心")
+        self.assertEqual(manifest["symbol"], symbol)
+        self.assertTrue(manifest["prefixValidated"])
+        self.assertEqual(manifest["end"] % 60, 0)
+        for period, seconds in (("5M", 300), ("15M", 900), ("1H", 3600), ("4H", 14400), ("1D", 86400)):
+            chunks = manifest["candles"][period]
+            self.assertEqual(chunks[0]["start"], manifest["start"])
+            self.assertEqual(chunks[-1]["end"], manifest["end"] // seconds * seconds)
+            self.assertTrue(all(a["end"] == b["start"] for a,b in zip(chunks, chunks[1:])))
+        versions = [(v["id"], v["versionCode"], v["name"]) for v in manifest["variants"]]
+        self.assertEqual(versions, [(CORE_VARIANT, "A001", "核心")])
         for v in manifest["variants"]:
             data = json.loads((manifest_path.parent/v["file"]).read_text(encoding="utf8"))
+            for source in (v, data):
+                self.assertEqual(source["weeklyFilters"], ["ema21", "sma60"])
+                self.assertIs(source["fourFalling"], True)
+                self.assertEqual(source["ma200Falling"], "1H")
+            self.assertEqual(data["symbol"], symbol)
+            self.assertEqual(data["summary"], v["summary"])
+            self.assertEqual(len(data["trades"]), v["summary"]["count"]+v["summary"]["openCount"])
             self.assertEqual((data["id"], data["versionCode"], data["name"]),
                              (v["id"], v["versionCode"], v["name"]))
             self.assertEqual(data["sma15Period"], 60)
@@ -243,6 +337,15 @@ class ExecutionTest(unittest.TestCase):
                     "week": t["entryTime"]//86400*86400, "day": t["entryTime"]//14400*14400})
                 self.assertEqual(t["facts"]["sampleTime"], t["entryTime"])
                 self.assertEqual(t["facts"]["dayPriceSampleTime"], t["entryTime"]//14400*14400)
+                trend = t["facts"]["fourFalling"]
+                self.assertEqual(trend["sampleTime"], t["entryTime"]//14400*14400)
+                self.assertLess(trend["sma60"], trend["previous"])
+                self.assertLess(trend["previous"], trend["twoBack"])
+                trend = t["facts"]["ma200Falling"]
+                self.assertEqual(trend["sampleTime"], t["entryTime"])
+                self.assertAlmostEqual(trend["sma200"], h[2], places=6)
+                self.assertLess(trend["sma200"], trend["previous"])
+                self.assertLess(trend["previous"], trend["twoBack"])
                 self.assertGreaterEqual(t["entryTime"],prev_end)
                 self.assertEqual(t["entryTime"]%3600,0)
                 self.assertEqual(t["entrySignalMs"],t["entryTime"]*1000-1)
@@ -256,8 +359,9 @@ class ExecutionTest(unittest.TestCase):
                 if t["exitTime"]:
                     self.assertEqual(t["exitSignalMs"],t["exitTime"]*1000-1)
                     x=t["exitFacts"]
-                    self.assertEqual(t["exitTime"]%14400, 0)
+                    self.assertEqual(t["exitTime"] % 14400, 0)
                     self.assertGreater(t["exitTime"], t["entryTime"])
+                    self.assertLess(t["exitTime"], manifest["end"])
                     self.assertEqual(set(x), {"fourClose", "fourEma21", "fourSma60", "fourSma200"})
                     triggers = []
                     if x["fourClose"] > x["fourEma21"]:
@@ -266,7 +370,12 @@ class ExecutionTest(unittest.TestCase):
                         triggers.append("D")
                     self.assertTrue(triggers)
                     self.assertEqual("+".join(triggers), t["reason"])
+                else:
+                    self.assertEqual(t["reason"], "OPEN")
+                    self.assertEqual(t["markedUntil"], manifest["end"])
+                    self.assertIsNone(t["exitPrice"])
             self.assertAlmostEqual(equity,data["summary"]["equity"],places=7)
+        return manifest["start"], manifest["end"]
 
 
 if __name__ == "__main__":

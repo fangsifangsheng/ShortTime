@@ -2,10 +2,10 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ShortTime · BTC 空环境复盘</title>
-<link rel="stylesheet" href="style.css">
+<title>ShortTime · 空环境复盘</title>
+<link rel="stylesheet" href="style.css?v=20261216">
 <script defer src="vendor/lightweight-charts.js"></script>
-<script type="module" src="app.js"></script>
+<script type="module" src="app.js?v=20261216-8"></script>
 </head>
 <body>
 <header class="top"><div class="shell bar">
@@ -14,22 +14,25 @@
   <button id="method" class="linkbtn">回测口径 <span aria-hidden="true">↗</span></button>
 </div></header>
 <main class="shell">
-  <div class="heading"><div><h1>BTC 空环境复盘</h1><p id="sample">正在读取行情快照…</p></div>
-    <label class="model">策略版本 <select id="variant" aria-label="策略版本"></select></label>
+  <div class="heading"><div><h1>空环境复盘</h1><p id="sample">正在读取行情快照…</p></div>
+    <div class="selectors">
+      <label class="model">标的 <select id="symbol" aria-label="标的"></select></label>
+      <label class="model">策略版本 <select id="variant" aria-label="策略版本"></select></label>
+    </div>
   </div>
   <section class="metrics" id="metrics" aria-label="策略回测汇总"></section>
   <div id="error" role="alert" hidden></div>
   <div class="work">
     <section class="panel chartpanel">
-      <div class="panelhead"><div class="instrument"><span class="coin" aria-hidden="true">₿</span><div><h2>BTC <span>/ USDT</span></h2><small>Binance 永续 · 标记价格</small></div></div>
+      <div class="panelhead"><div class="instrument"><span class="coin" aria-hidden="true"></span><div><h2 id="pair"></h2><small>Binance 永续 · 标记价格</small></div></div>
         <div class="legend"><i></i> 空单持仓区间</div>
       </div>
       <div class="toolbar"><div id="periods" class="switch" aria-label="K 线周期"></div>
-        <div class="tools"><button id="ma" aria-pressed="false" title="显示或隐藏 EMA21、SMA60、SMA200">均线</button><button id="focus" title="定位当前交易">定位交易</button></div>
+        <div class="tools"><button id="ma" aria-pressed="true" title="显示或隐藏 EMA21、SMA60、SMA200">均线</button><button id="focus" title="定位当前交易">定位交易</button></div>
       </div>
-      <div id="averages" hidden><span>EMA21</span><span>SMA60</span><span>SMA200</span></div>
+      <div id="averages"><span>EMA21</span><span>SMA60</span><span>SMA200</span></div>
       <div id="ohlc" class="ohlc" aria-live="off"></div>
-      <div id="plot" aria-label="BTC K 线与空单持仓区间"><div id="load">读取行情…</div></div>
+      <div id="plot" aria-label="K 线与空单持仓区间"><div id="load">读取行情…</div></div>
       <div class="chartfoot"><span id="visibleDates"></span><span>UTC · TradingView Lightweight Charts™</span></div>
     </section>
     <aside class="panel details"><div class="panelhead"><h2>交易详情</h2><div class="arrows"><button id="prev" aria-label="上一笔交易">←</button><button id="next" aria-label="下一笔交易">→</button></div></div><div id="detailBody"></div></aside>

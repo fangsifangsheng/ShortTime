@@ -4,10 +4,10 @@ import pandas as pd
 
 from market import START, TRADE_START
 
-PERIODS = {"15M": 900, "1H": 3600, "4H": 14400, "1D": 86400, "1W": 604800}
+PERIODS = {"5M": 300, "15M": 900, "1H": 3600, "4H": 14400, "1D": 86400, "1W": 604800}
 
 
-def make_frames(mark):
+def make_frames(mark, repairs=None):
     frames = {}
     for label, seconds in PERIODS.items():
         # START is Monday 00 UTC, so weeks, days and intraday bars all align.
@@ -17,6 +17,14 @@ def make_frames(mark):
         boundary = START + np.arange(1, count+1)*seconds
         f = pd.DataFrame(dict(open=blocks[:, 0, 0], high=blocks[:, :, 1].max(axis=1),
                               low=blocks[:, :, 2].min(axis=1), close=blocks[:, -1, 3]), index=boundary)
+        if repairs and label in repairs:
+            bars = repairs[label]
+            completed = bars.loc[bars.index.isin(f.index)]
+            f.loc[completed.index, completed.columns] = completed
+            # Count actual bars for moving averages, then restore the empty time slot.
+            f = f.drop(index=completed.index[completed.isna().all(axis=1)])
+        if f.isna().any().any():
+            raise ValueError(f"Missing {label} mark-price bars")
         c = f.close
         for period in (8, 16, 21):
             f[f"ema{period}"] = c.ewm(span=period, adjust=False).mean()
@@ -25,7 +33,7 @@ def make_frames(mark):
         f["dif"] = f.ema8 - f.ema16
         f["prevDif"] = f.dif.shift()
         f["signal"] = f.dif.rolling(11).mean()
-        frames[label] = f
+        frames[label] = f.reindex(boundary) if len(f) != count else f
     return frames
 
 
@@ -58,11 +66,12 @@ def provisional(frames, label, samples):
 
 def core_entry(h):
     return ((h.weekClose < h.weekEma21) & (h.weekClose < h.weekSma60) & (h.w_dif < h.w_prevDif) &
-            (h.d_close < h.d_ema21) &
-            (h.d_ema21 < h.d_sma60) & (h.d_dif < h.d_prevDif) &
+            (h.d_close < h.d_ema21) & (h.d_ema21 < h.d_sma60) & (h.d_dif < h.d_prevDif) &
+            (h.closedFourSma60 < h.previousFourSma60) & (h.previousFourSma60 < h.twoBackFourSma60) &
             (h.f_close < h.f_ema21) & (h.f_ema21 < h.f_sma60) & (h.f_sma60 < h.f_sma200) &
             (h.f_dif < h.f_signal) & (h.h_ema21 < h.h_sma200) & (h.h_ema21 < h.h_sma60) &
-            (h.h_sma60 < h.h_sma200) & (h.m_ema21 < h.m_sma60))
+            (h.h_sma60 < h.h_sma200) & (h.h_sma200 < h.ma200Previous) &
+            (h.ma200Previous < h.ma200TwoBack) & (h.m_ema21 < h.m_sma60))
 
 
 def hour_decisions(frames, weekly_history):
@@ -78,8 +87,15 @@ def hour_decisions(frames, weekly_history):
     daily = provisional(frames, "1D", closed_four).add_prefix("d_")
     daily["d_difTime"] = daily.index
     daily["dayPriceSampleTime"] = daily.index
+    # Shift before expanding the completed 4H samples to hourly decisions.
+    daily["closedFourTime"] = closed_four.index
+    daily["closedFourSma60"] = closed_four.sma60
+    daily["previousFourSma60"] = closed_four.sma60.shift()
+    daily["twoBackFourSma60"] = closed_four.sma60.shift(2)
     out = weekly.reindex(h.index, method="ffill").join(daily.reindex(h.index, method="ffill"))
     out["sampleTime"] = h.index
+    out["ma200Previous"] = h.sma200.shift()
+    out["ma200TwoBack"] = h.sma200.shift(2)
     four = provisional(frames, "4H", h)
     for prefix, frame, cols in (
         ("f", four, ["close", "ema21", "sma60", "sma200", "dif", "signal", "prevDif"]),
@@ -113,35 +129,42 @@ def entry_facts(row, small):
     facts["dayPriceSampleTime"] = int(row.dayPriceSampleTime)
     facts["smallFilter"] = dict(sampleTime=int(small.name), sma=float(row.m_sma60))
     facts["fourWhiteGreen"] = dict(sma60=float(row.f_sma60), sma200=float(row.f_sma200))
+    facts["fourFalling"] = dict(sampleTime=int(row.closedFourTime), sma60=float(row.closedFourSma60),
+                                previous=float(row.previousFourSma60), twoBack=float(row.twoBackFourSma60))
+    facts["ma200Falling"] = dict(sampleTime=int(row.sampleTime), sma200=float(row.h_sma200),
+                                 previous=float(row.ma200Previous), twoBack=float(row.ma200TwoBack))
     return facts
 
 
 def intervals(frames, hours, end, start=TRADE_START):
     small = frames["15M"]
     edge = hours.entry & ~hours.entry.shift(1, fill_value=False)
-    # Never execute at the exclusive sample end. A pending signal has no fill.
-    clock = hours.index
-    times = clock[(clock >= start) & (clock < end)]
-    entries = set(edge.index[edge])
-    a_times = set(hours.index[hours.exitA])
-    d_times = set(hours.index[hours.exitD])
+    entries = hours.index[edge & (hours.index >= start) & (hours.index < end)]
+    exits = hours.index[(hours.exitA | hours.exitD) & (hours.index < end)]
     trades = []
-    active = None
-    for t in times:
-        t = int(t)
-        if active is not None:
-            a, d = t in a_times, t in d_times
-            if a or d:
-                hr = hours.loc[t]
-                facts = dict(fourClose=float(hr.exitFourClose), fourEma21=float(hr.exitFourEma21),
-                             fourSma60=float(hr.exitFourSma60), fourSma200=float(hr.exitFourSma200))
-                reason = "+".join(label for label, hit in (("A", a), ("D", d)) if hit)
-                active.update(exitTime=t, exitSignalMs=t*1000-1, reason=reason, exitFacts=facts)
-                active = None
-        elif t in entries:
-            active = dict(id=len(trades)+1, entryTime=t, entrySignalMs=t*1000-1,
-                          exitTime=None, exitSignalMs=None, reason="OPEN", exitFacts=None,
-                          facts=entry_facts(hours.loc[t], small.loc[t]))
-            trades.append(active)
+    last_exit = start - 1
+    for entry in entries:
+        if entry <= last_exit:
+            continue
+        entry = int(entry)
+        trade = dict(id=len(trades)+1, entryTime=entry, entrySignalMs=entry*1000-1,
+                     exitTime=None, exitSignalMs=None, reason="OPEN", exitFacts=None,
+                     facts=entry_facts(hours.loc[entry], small.loc[entry]))
+        trades.append(trade)
+        # Only a later close can exit. No new position at the same exit instant.
+        pos = exits.searchsorted(entry, side="right")
+        if pos == len(exits):
+            break
+        last_exit = int(exits[pos])
+        hr = hours.loc[last_exit]
+        facts = dict(fourClose=float(hr.exitFourClose), fourEma21=float(hr.exitFourEma21),
+                     fourSma60=float(hr.exitFourSma60), fourSma200=float(hr.exitFourSma200))
+        reasons = []
+        if hr.exitA:
+            reasons.append("A")
+        if hr.exitD:
+            reasons.append("D")
+        trade.update(exitTime=last_exit, exitSignalMs=last_exit*1000-1,
+                     reason="+".join(reasons), exitFacts=facts)
     return trades
 

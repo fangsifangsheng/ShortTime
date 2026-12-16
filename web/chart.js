@@ -1,3 +1,5 @@
+const steps = {'5M':300, '15M':900, '1H':3600, '4H':14400, '1D':86400};
+
 export class PriceChart {
     constructor(host, manifest, baseUrl, onPick, onError) {
         this.host = host;
@@ -7,7 +9,7 @@ export class PriceChart {
         this.onError = onError;
         this.cache = new Map();
         this.token = 0;
-        this.period = '1H';
+        this.period = '4H';
         this.rows = [];
         this.trades = [];
         this.version = 0;
@@ -26,7 +28,7 @@ export class PriceChart {
             borderVisible:false,priceLineVisible:false,lastValueVisible:true,
         });
         this.lines = ['#d3ae62','#e6e4dc','#71b090'].map(color=>this.chart.addSeries(lib.LineSeries,{
-            color,lineWidth:1,priceLineVisible:false,lastValueVisible:false,crosshairMarkerVisible:false,visible:false,
+            color,lineWidth:1,priceLineVisible:false,lastValueVisible:false,crosshairMarkerVisible:false,visible:true,
         }));
         const renderer = {draw:target=>target.useMediaCoordinateSpace(scope=>this.drawBands(scope))};
         const view = {zOrder:()=>'bottom',renderer:()=>renderer};
@@ -54,7 +56,7 @@ export class PriceChart {
         if (!Number.isFinite(t)) return '';
         return new Date(t*1000).toISOString().slice(0,withTime?16:10).replace('T',' ');
     }
-    get step() {return { '15M':900, '1H':3600, '4H':14400, '1D':86400 }[this.period];}
+    get step() {return steps[this.period];}
     coordinates(tr) {
         // Lightweight Charts accepts integer logical indices. Interpolate inside the candle slot.
         const origin=this.axis.logicalToCoordinate(0);
@@ -94,7 +96,7 @@ export class PriceChart {
     }
     quote(row) {
         const el=document.querySelector('#ohlc');
-        if (!row) {el.textContent='';return;}
+        if (!row || row[1]==null) {el.textContent='';return;}
         const labels=['开','高','低','收'];
         el.innerHTML=`<span>${this.date(row[0],this.period!=='1D')}</span>`+
             labels.map((l,i)=>`<span>${l} <b>${this.digits.format(row[i+1])}</b></span>`).join('');
@@ -103,15 +105,15 @@ export class PriceChart {
         if (!range || !this.rows.length) return null;
         return [this.first+range.from*this.step,this.first+range.to*this.step];
     }
-    async focus(tr) {
+    async focus(tr,period=this.period) {
         const middle=(tr.entryTime+tr.markedUntil)/2;
-        const span=Math.max(85*this.step,(tr.markedUntil-tr.entryTime)*1.8);
-        await this.window(this.period,middle,span);
+        const span=Math.max(85*steps[period],(tr.markedUntil-tr.entryTime)*1.8);
+        await this.window(period,middle,span);
     }
     async change(period) {
         const current=this.times();
         const middle=current?(current[0]+current[1])/2:(this.manifest.start+this.manifest.end)/2;
-        const nextStep={ '15M':900, '1H':3600, '4H':14400, '1D':86400 }[period];
+        const nextStep=steps[period];
         const span=current?Math.min(420*nextStep,Math.max(55*nextStep,current[1]-current[0])):100*nextStep;
         await this.window(period,middle,span);
     }
@@ -129,7 +131,8 @@ export class PriceChart {
         this.rows=blocks.flat();
         this.first=this.rows[0][0];
         this.lo=lo;this.hi=hi;
-        this.series.setData(this.rows.map(([time,open,high,low,close])=>({time,open,high,low,close})));
+        this.series.setData(this.rows.map(([time,open,high,low,close])=>
+            open==null ? {time} : {time,open,high,low,close}));
         this.lines.forEach((line,i)=>line.setData(this.rows.filter(r=>r[5+i]!=null).map(r=>({time:r[0],value:r[5+i]}))));
         this.redraw?.();
     }
@@ -140,7 +143,7 @@ export class PriceChart {
         document.querySelector('#load').hidden=false;
         this.period=period;
         const chunks=this.manifest.candles[period];
-        const min=chunks[0].start,max=chunks.at(-1).end-this.step;
+        const min=chunks[0].start,max=this.manifest.end+this.step;
         const from=Math.max(min,Math.min(middle-span/2,max-span));
         const to=Math.min(max,from+span);
         let lo=chunks.findIndex(c=>c.end>from);
