@@ -1,0 +1,22 @@
+# Downloaded market data and generated backtest reports
+/cache/
+/web/data/
+
+# Python environments, bytecode and test caches
+.venv/
+/venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.coverage
+
+# Local configuration and logs
+.env
+.env.*
+!.env.example
+*.log
+
+# OS metadata
+Thumbs.db
+.DS_Store
